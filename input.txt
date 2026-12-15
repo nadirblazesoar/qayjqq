@@ -1,0 +1,1074 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+## `requirements.txt`
+
+```text
+httpx>=0.27.0
+matplotlib>=3.9.0
+numpy>=2.0.0
+pandas>=2.2.0
+scipy>=1.14.0
+seaborn>=0.13.2
+
+```
+
+## `weather_markets/__init__.py`
+
+```python
+from weather_markets.logic.analyzer import analyze_temperature_market
+from weather_markets.visualization.plots import plot_temperature_analysis
+
+```
+
+## `weather_markets/config.py`
+
+```python
+import os
+
+GAMMA_API_URL = os.getenv("GAMMA_API_URL", "https://gamma-api.polymarket.com")
+CLOB_API_URL = os.getenv("CLOB_API_URL", "https://clob.polymarket.com")
+OPEN_METEO_URL = os.getenv("OPEN_METEO_URL", "https://api.open-meteo.com")
+OPEN_METEO_GEOCODING_URL = os.getenv(
+    "OPEN_METEO_GEOCODING_URL",
+    "https://geocoding-api.open-meteo.com",
+)
+MET_NORWAY_URL = os.getenv(
+    "MET_NORWAY_URL",
+    "https://api.met.no/weatherapi/locationforecast/2.0",
+)
+WEATHERAPI_URL = os.getenv("WEATHERAPI_URL", "https://api.weatherapi.com/v1")
+WEATHERAPI_KEY = os.getenv("WEATHERAPI_KEY")
+HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "30"))
+USER_AGENT = os.getenv(
+    "WEATHER_ANALYSER_USER_AGENT",
+    "PolymarketWeatherAnalyser/1.0 contact@example.com",
+)
+DEFAULT_TEMPERATURE_SIGMA = float(os.getenv("DEFAULT_TEMPERATURE_SIGMA", "1.5"))
+OUTPUT_DIRECTORY = os.getenv("OUTPUT_DIRECTORY", "output")
+
+```
+
+## `weather_markets/data/__init__.py`
+
+```python
+from weather_markets.data.polymarket import PolymarketClient
+from weather_markets.data.geocoding import GeocodingClient
+
+```
+
+## `weather_markets/data/http.py`
+
+```python
+import httpx
+
+from weather_markets.config import HTTP_TIMEOUT, USER_AGENT
+
+
+class HttpClient:
+    def __init__(self):
+        self.client = httpx.Client(
+            timeout=HTTP_TIMEOUT,
+            follow_redirects=True,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "application/json",
+            },
+        )
+
+    def get_json(self, url, params=None, headers=None):
+        response = self.client.get(url, params=params, headers=headers)
+        response.raise_for_status()
+        return response.json()
+
+    def close(self):
+        self.client.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+```
+
+## `weather_markets/data/polymarket.py`
+
+```python
+import json
+
+from weather_markets.config import CLOB_API_URL, GAMMA_API_URL
+from weather_markets.data.http import HttpClient
+
+
+class PolymarketClient:
+    def __init__(self, http=None):
+        self.http = http or HttpClient()
+        self.owns_http = http is None
+
+    def get_event_by_slug(self, slug):
+        return self.http.get_json(f"{GAMMA_API_URL}/events/slug/{slug}")
+
+    def get_price_history(self, token_id, interval="max", fidelity=60):
+        payload = self.http.get_json(
+            f"{CLOB_API_URL}/prices-history",
+            params={
+                "market": token_id,
+                "interval": interval,
+                "fidelity": fidelity,
+            },
+        )
+        return payload.get("history", [])
+
+    def get_event_price_histories(self, event, interval="max", fidelity=60):
+        histories = {}
+
+        for market in event.get("markets", []):
+            token_ids = self._json_list(market.get("clobTokenIds"))
+            outcomes = self._json_list(market.get("outcomes"))
+
+            if not token_ids:
+                continue
+
+            yes_index = 0
+
+            if outcomes:
+                normalized = [str(value).strip().lower() for value in outcomes]
+                if "yes" in normalized:
+                    yes_index = normalized.index("yes")
+
+            if yes_index >= len(token_ids):
+                continue
+
+            token_id = token_ids[yes_index]
+
+            try:
+                histories[market.get("id")] = self.get_price_history(
+                    token_id,
+                    interval,
+                    fidelity,
+                )
+            except Exception:
+                histories[market.get("id")] = []
+
+        return histories
+
+    def close(self):
+        if self.owns_http:
+            self.http.close()
+
+    def _json_list(self, value):
+        if isinstance(value, list):
+            return value
+
+        if not value:
+            return []
+
+        try:
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, list) else []
+        except Exception:
+            return []
+
+```
+
+## `weather_markets/data/geocoding.py`
+
+```python
+from weather_markets.config import OPEN_METEO_GEOCODING_URL
+from weather_markets.data.http import HttpClient
+
+
+class GeocodingClient:
+    def __init__(self, http=None):
+        self.http = http or HttpClient()
+        self.owns_http = http is None
+
+    def search(self, location, count=10):
+        payload = self.http.get_json(
+            f"{OPEN_METEO_GEOCODING_URL}/v1/search",
+            params={
+                "name": location,
+                "count": count,
+                "language": "en",
+                "format": "json",
+            },
+        )
+        return payload.get("results", [])
+
+    def resolve(self, location):
+        results = self.search(location)
+
+        if not results:
+            raise ValueError(f"Location not found: {location}")
+
+        ranked = sorted(
+            results,
+            key=lambda item: (
+                item.get("feature_code") in {"PPLC", "PPLA", "PPLA2"},
+                item.get("population") or 0,
+            ),
+            reverse=True,
+        )
+
+        item = ranked[0]
+
+        return {
+            "name": item.get("name", location),
+            "country": item.get("country"),
+            "admin1": item.get("admin1"),
+            "latitude": float(item["latitude"]),
+            "longitude": float(item["longitude"]),
+            "timezone": item.get("timezone", "UTC"),
+            "elevation": item.get("elevation"),
+        }
+
+    def close(self):
+        if self.owns_http:
+            self.http.close()
+
+```
+
+## `weather_markets/data/weather/__init__.py`
+
+```python
+from weather_markets.data.weather.ensemble import WeatherEnsembleClient
+from weather_markets.data.weather.met_norway import MetNorwayClient
+from weather_markets.data.weather.open_meteo import OpenMeteoClient
+from weather_markets.data.weather.weatherapi import WeatherApiClient
+
+```
+
+## `weather_markets/data/weather/open_meteo.py`
+
+```python
+from weather_markets.config import OPEN_METEO_URL
+from weather_markets.data.http import HttpClient
+
+
+class OpenMeteoClient:
+    models = [
+        ("Open-Meteo Best Match", "best_match"),
+        ("ECMWF IFS", "ecmwf_ifs025"),
+        ("GFS Global", "gfs_global"),
+        ("ICON Global", "icon_global"),
+        ("GEM Global", "gem_global"),
+    ]
+
+    def __init__(self, http=None):
+        self.http = http or HttpClient()
+        self.owns_http = http is None
+
+    def get_temperature_forecasts(self, latitude, longitude, date, timezone):
+        forecasts = []
+
+        for source_name, model in self.models:
+            try:
+                payload = self.http.get_json(
+                    f"{OPEN_METEO_URL}/v1/forecast",
+                    params={
+                        "latitude": latitude,
+                        "longitude": longitude,
+                        "daily": "temperature_2m_max,temperature_2m_min",
+                        "temperature_unit": "celsius",
+                        "timezone": timezone,
+                        "start_date": date,
+                        "end_date": date,
+                        "models": model,
+                    },
+                )
+
+                daily = payload.get("daily", {})
+                dates = daily.get("time", [])
+
+                if date not in dates:
+                    continue
+
+                index = dates.index(date)
+                maximum = daily.get("temperature_2m_max", [])[index]
+                minimum = daily.get("temperature_2m_min", [])[index]
+
+                if maximum is None:
+                    continue
+
+                forecasts.append(
+                    {
+                        "source": source_name,
+                        "model": model,
+                        "maximum_c": float(maximum),
+                        "minimum_c": float(minimum) if minimum is not None else None,
+                        "low_c": float(maximum) - 1.5,
+                        "high_c": float(maximum) + 1.5,
+                    }
+                )
+            except Exception:
+                continue
+
+        return forecasts
+
+    def close(self):
+        if self.owns_http:
+            self.http.close()
+
+```
+
+## `weather_markets/data/weather/met_norway.py`
+
+```python
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from weather_markets.config import MET_NORWAY_URL
+from weather_markets.data.http import HttpClient
+
+
+class MetNorwayClient:
+    def __init__(self, http=None):
+        self.http = http or HttpClient()
+        self.owns_http = http is None
+
+    def get_temperature_forecasts(self, latitude, longitude, date, timezone):
+        payload = self.http.get_json(
+            f"{MET_NORWAY_URL}/compact",
+            params={
+                "lat": latitude,
+                "lon": longitude,
+            },
+        )
+
+        values = []
+        zone = ZoneInfo(timezone)
+
+        for item in payload.get("properties", {}).get("timeseries", []):
+            timestamp = item.get("time")
+
+            if not timestamp:
+                continue
+
+            local_time = datetime.fromisoformat(
+                timestamp.replace("Z", "+00:00")
+            ).astimezone(zone)
+
+            if local_time.date().isoformat() != date:
+                continue
+
+            details = item.get("data", {}).get("instant", {}).get("details", {})
+            temperature = details.get("air_temperature")
+
+            if temperature is not None:
+                values.append(float(temperature))
+
+        if not values:
+            return []
+
+        maximum = max(values)
+        minimum = min(values)
+
+        return [
+            {
+                "source": "MET Norway",
+                "model": "met_locationforecast",
+                "maximum_c": maximum,
+                "minimum_c": minimum,
+                "low_c": maximum - 1.8,
+                "high_c": maximum + 1.8,
+            }
+        ]
+
+    def close(self):
+        if self.owns_http:
+            self.http.close()
+
+```
+
+## `weather_markets/data/weather/weatherapi.py`
+
+```python
+from weather_markets.config import WEATHERAPI_KEY, WEATHERAPI_URL
+from weather_markets.data.http import HttpClient
+
+
+class WeatherApiClient:
+    def __init__(self, http=None, api_key=None):
+        self.http = http or HttpClient()
+        self.owns_http = http is None
+        self.api_key = api_key or WEATHERAPI_KEY
+
+    def get_temperature_forecasts(self, latitude, longitude, date, timezone=None):
+        if not self.api_key:
+            return []
+
+        payload = self.http.get_json(
+            f"{WEATHERAPI_URL}/forecast.json",
+            params={
+                "key": self.api_key,
+                "q": f"{latitude},{longitude}",
+                "days": 14,
+                "aqi": "no",
+                "alerts": "no",
+            },
+        )
+
+        for item in payload.get("forecast", {}).get("forecastday", []):
+            if item.get("date") != date:
+                continue
+
+            day = item.get("day", {})
+            maximum = day.get("maxtemp_c")
+            minimum = day.get("mintemp_c")
+
+            if maximum is None:
+                return []
+
+            return [
+                {
+                    "source": "WeatherAPI",
+                    "model": "weatherapi_consensus",
+                    "maximum_c": float(maximum),
+                    "minimum_c": float(minimum) if minimum is not None else None,
+                    "low_c": float(maximum) - 1.7,
+                    "high_c": float(maximum) + 1.7,
+                }
+            ]
+
+        return []
+
+    def close(self):
+        if self.owns_http:
+            self.http.close()
+
+```
+
+## `weather_markets/data/weather/ensemble.py`
+
+```python
+from weather_markets.data.http import HttpClient
+from weather_markets.data.weather.met_norway import MetNorwayClient
+from weather_markets.data.weather.open_meteo import OpenMeteoClient
+from weather_markets.data.weather.weatherapi import WeatherApiClient
+
+
+class WeatherEnsembleClient:
+    def __init__(self):
+        self.http = HttpClient()
+        self.sources = [
+            OpenMeteoClient(self.http),
+            MetNorwayClient(self.http),
+            WeatherApiClient(self.http),
+        ]
+
+    def get_temperature_forecasts(self, location, date):
+        forecasts = []
+
+        for source in self.sources:
+            try:
+                forecasts.extend(
+                    source.get_temperature_forecasts(
+                        location["latitude"],
+                        location["longitude"],
+                        date,
+                        location["timezone"],
+                    )
+                )
+            except Exception:
+                continue
+
+        return forecasts
+
+    def close(self):
+        self.http.close()
+
+```
+
+## `weather_markets/logic/__init__.py`
+
+```python
+from weather_markets.logic.analyzer import analyze_temperature_market
+
+```
+
+## `weather_markets/logic/temperature.py`
+
+```python
+import json
+import re
+from datetime import date as date_type
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+from scipy.stats import norm
+
+from weather_markets.config import DEFAULT_TEMPERATURE_SIGMA
+
+
+def parse_event_location(event):
+    title = event.get("title", "")
+    patterns = [
+        r"temperature\s+in\s+(.+?)\s+on\s+",
+        r"temperature\s+at\s+(.+?)\s+on\s+",
+        r"in\s+(.+?)\s+on\s+[A-Z][a-z]+\s+\d+",
+    ]
+
+    for pattern in patterns:
+        match = re.search(pattern, title, re.IGNORECASE)
+
+        if match:
+            return match.group(1).strip(" ?")
+
+    series = event.get("series", [])
+
+    if series:
+        title = series[0].get("title", "")
+        title = re.sub(r"\s+Daily Weather$", "", title, flags=re.IGNORECASE)
+
+        if title:
+            return title.strip()
+
+    raise ValueError("Unable to parse event location")
+
+
+def parse_event_date(event):
+    value = event.get("eventDate") or event.get("endDate")
+
+    if not value:
+        title = event.get("title", "")
+        match = re.search(
+            r"on\s+([A-Z][a-z]+\s+\d{1,2}(?:,\s*|\s+)\d{4})",
+            title,
+        )
+
+        if match:
+            return datetime.strptime(
+                match.group(1).replace(",", ""),
+                "%B %d %Y",
+            ).date().isoformat()
+
+        raise ValueError("Unable to parse event date")
+
+    return str(value)[:10]
+
+
+def parse_json_list(value):
+    if isinstance(value, list):
+        return value
+
+    if not value:
+        return []
+
+    try:
+        parsed = json.loads(value)
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+def get_yes_probability(market):
+    outcomes = parse_json_list(market.get("outcomes"))
+    prices = parse_json_list(market.get("outcomePrices"))
+
+    if not prices:
+        return np.nan
+
+    normalized = [str(value).strip().lower() for value in outcomes]
+    index = normalized.index("yes") if "yes" in normalized else 0
+
+    if index >= len(prices):
+        return np.nan
+
+    return float(prices[index])
+
+
+def parse_temperature_number(value):
+    match = re.search(r"(-?\d+(?:\.\d+)?)\s*°?\s*([CF])?", value, re.IGNORECASE)
+
+    if not match:
+        return None
+
+    number = float(match.group(1))
+    unit = (match.group(2) or "C").upper()
+
+    if unit == "F":
+        number = (number - 32) * 5 / 9
+
+    return number
+
+
+def parse_temperature_bracket(label):
+    normalized = (
+        label.replace("º", "°")
+        .replace("℃", "°C")
+        .replace("℉", "°F")
+        .strip()
+    )
+
+    numbers = re.findall(
+        r"-?\d+(?:\.\d+)?\s*°?\s*[CF]?",
+        normalized,
+        re.IGNORECASE,
+    )
+    values = [parse_temperature_number(number) for number in numbers]
+    values = [value for value in values if value is not None]
+    lower_text = normalized.lower()
+
+    if not values:
+        return -np.inf, np.inf
+
+    if any(token in lower_text for token in ["or below", "or less", "under", "below"]):
+        return -np.inf, values[0] + 0.5
+
+    if any(token in lower_text for token in ["or higher", "or more", "above", "over"]):
+        return values[0] - 0.5, np.inf
+
+    if len(values) >= 2:
+        low = min(values)
+        high = max(values)
+        return low - 0.5, high + 0.5
+
+    return values[0] - 0.5, values[0] + 0.5
+
+
+def build_market_frame(event):
+    rows = []
+
+    for market in event.get("markets", []):
+        label = (
+            market.get("groupItemTitle")
+            or market.get("question")
+            or market.get("slug")
+            or market.get("id")
+        )
+        lower, upper = parse_temperature_bracket(label)
+
+        rows.append(
+            {
+                "market_id": market.get("id"),
+                "label": label,
+                "lower_c": lower,
+                "upper_c": upper,
+                "market_probability": get_yes_probability(market),
+                "liquidity": float(
+                    market.get("liquidityNum")
+                    or market.get("liquidity")
+                    or 0
+                ),
+                "volume": float(
+                    market.get("volumeNum")
+                    or market.get("volume")
+                    or 0
+                ),
+                "best_bid": to_float(market.get("bestBid")),
+                "best_ask": to_float(market.get("bestAsk")),
+                "last_trade": to_float(market.get("lastTradePrice")),
+                "spread": to_float(market.get("spread")),
+                "one_day_change": to_float(market.get("oneDayPriceChange")),
+            }
+        )
+
+    frame = pd.DataFrame(rows)
+
+    if frame.empty:
+        raise ValueError("Event contains no markets")
+
+    frame = frame.sort_values(["lower_c", "upper_c"]).reset_index(drop=True)
+    total = frame["market_probability"].sum()
+
+    if np.isfinite(total) and total > 0:
+        frame["market_probability_normalized"] = (
+            frame["market_probability"] / total
+        )
+    else:
+        frame["market_probability_normalized"] = frame["market_probability"]
+
+    return frame
+
+
+def build_forecast_frame(forecasts):
+    frame = pd.DataFrame(forecasts)
+
+    if frame.empty:
+        raise ValueError("No weather forecasts available")
+
+    for column in ["maximum_c", "minimum_c", "low_c", "high_c"]:
+        if column not in frame:
+            frame[column] = np.nan
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+
+    frame = frame.dropna(subset=["maximum_c"]).reset_index(drop=True)
+    frame["sigma_c"] = (
+        (frame["high_c"] - frame["low_c"]).abs() / 3.92
+    ).clip(lower=0.65)
+
+    frame["sigma_c"] = frame["sigma_c"].fillna(DEFAULT_TEMPERATURE_SIGMA)
+
+    if frame.empty:
+        raise ValueError("No valid temperature forecasts available")
+
+    return frame
+
+
+def mixture_probability(lower, upper, forecast_frame):
+    probabilities = []
+
+    for row in forecast_frame.itertuples():
+        lower_probability = 0 if np.isneginf(lower) else norm.cdf(
+            lower,
+            loc=row.maximum_c,
+            scale=row.sigma_c,
+        )
+        upper_probability = 1 if np.isposinf(upper) else norm.cdf(
+            upper,
+            loc=row.maximum_c,
+            scale=row.sigma_c,
+        )
+        probabilities.append(max(upper_probability - lower_probability, 0))
+
+    return float(np.mean(probabilities))
+
+
+def add_model_probabilities(market_frame, forecast_frame):
+    frame = market_frame.copy()
+    frame["model_probability"] = frame.apply(
+        lambda row: mixture_probability(
+            row["lower_c"],
+            row["upper_c"],
+            forecast_frame,
+        ),
+        axis=1,
+    )
+
+    total = frame["model_probability"].sum()
+
+    if total > 0:
+        frame["model_probability_normalized"] = frame["model_probability"] / total
+    else:
+        frame["model_probability_normalized"] = frame["model_probability"]
+
+    frame["edge"] = (
+        frame["model_probability_normalized"]
+        - frame["market_probability_normalized"]
+    )
+    frame["absolute_edge"] = frame["edge"].abs()
+    frame["fair_yes_price"] = frame["model_probability_normalized"]
+    frame["market_yes_price"] = frame["market_probability"]
+    frame["expected_value_per_dollar"] = np.where(
+        frame["market_probability"] > 0,
+        frame["model_probability_normalized"] / frame["market_probability"] - 1,
+        np.nan,
+    )
+    frame["confidence_weighted_edge"] = (
+        frame["edge"]
+        * np.log1p(frame["liquidity"])
+        / np.log1p(max(frame["liquidity"].max(), 1))
+    )
+
+    return frame
+
+
+def build_density(forecast_frame, market_frame):
+    finite_values = []
+
+    for value in market_frame["lower_c"]:
+        if np.isfinite(value):
+            finite_values.append(value)
+
+    for value in market_frame["upper_c"]:
+        if np.isfinite(value):
+            finite_values.append(value)
+
+    finite_values.extend(forecast_frame["maximum_c"].tolist())
+    minimum = min(finite_values) - 4
+    maximum = max(finite_values) + 4
+    temperatures = np.linspace(minimum, maximum, 800)
+    densities = []
+
+    for row in forecast_frame.itertuples():
+        density = norm.pdf(
+            temperatures,
+            loc=row.maximum_c,
+            scale=row.sigma_c,
+        )
+        densities.append(density)
+
+    mixture = np.mean(densities, axis=0)
+
+    return pd.DataFrame(
+        {
+            "temperature_c": temperatures,
+            "density": mixture,
+        }
+    )
+
+
+def build_history_frame(event, histories):
+    rows = []
+    market_labels = {
+        str(market.get("id")): (
+            market.get("groupItemTitle")
+            or market.get("question")
+            or market.get("id")
+        )
+        for market in event.get("markets", [])
+    }
+
+    for market_id, history in histories.items():
+        for point in history:
+            timestamp = point.get("t")
+            price = point.get("p")
+
+            if timestamp is None or price is None:
+                continue
+
+            rows.append(
+                {
+                    "market_id": str(market_id),
+                    "label": market_labels.get(str(market_id), str(market_id)),
+                    "timestamp": pd.to_datetime(
+                        timestamp,
+                        unit="s",
+                        utc=True,
+                    ),
+                    "price": float(price),
+                }
+            )
+
+    if not rows:
+        return pd.DataFrame(
+            columns=["market_id", "label", "timestamp", "price"]
+        )
+
+    return pd.DataFrame(rows).sort_values("timestamp").reset_index(drop=True)
+
+
+def build_summary(event, location, market_frame, forecast_frame):
+    weights = 1 / np.square(forecast_frame["sigma_c"])
+    weighted_mean = np.average(forecast_frame["maximum_c"], weights=weights)
+    disagreement = forecast_frame["maximum_c"].std(ddof=0)
+    highest_edge = market_frame.loc[market_frame["edge"].idxmax()]
+    lowest_edge = market_frame.loc[market_frame["edge"].idxmin()]
+    target = parse_event_date(event)
+    target_date = date_type.fromisoformat(target)
+    now_date = datetime.now(timezone.utc).date()
+    horizon_days = (target_date - now_date).days
+
+    return {
+        "event_id": event.get("id"),
+        "slug": event.get("slug"),
+        "title": event.get("title"),
+        "target_date": target,
+        "horizon_days": horizon_days,
+        "location": location,
+        "ensemble_mean_c": float(forecast_frame["maximum_c"].mean()),
+        "weighted_mean_c": float(weighted_mean),
+        "ensemble_median_c": float(forecast_frame["maximum_c"].median()),
+        "ensemble_min_c": float(forecast_frame["maximum_c"].min()),
+        "ensemble_max_c": float(forecast_frame["maximum_c"].max()),
+        "model_disagreement_c": float(disagreement),
+        "source_count": int(len(forecast_frame)),
+        "market_count": int(len(market_frame)),
+        "total_liquidity": float(market_frame["liquidity"].sum()),
+        "total_volume": float(market_frame["volume"].sum()),
+        "largest_positive_edge": {
+            "label": highest_edge["label"],
+            "edge": float(highest_edge["edge"]),
+        },
+        "largest_negative_edge": {
+            "label": lowest_edge["label"],
+            "edge": float(lowest_edge["edge"]),
+        },
+    }
+
+
+def to_float(value):
+    try:
+        return float(value)
+    except Exception:
+        return np.nan
+
+```
+
+## `weather_markets/logic/analyzer.py`
+
+```python
+from weather_markets.data.geocoding import GeocodingClient
+from weather_markets.data.polymarket import PolymarketClient
+from weather_markets.data.weather.ensemble import WeatherEnsembleClient
+from weather_markets.logic.temperature import (
+    add_model_probabilities,
+    build_density,
+    build_forecast_frame,
+    build_history_frame,
+    build_market_frame,
+    build_summary,
+    parse_event_date,
+    parse_event_location,
+)
+
+
+def analyze_temperature_market(slug, include_history=True):
+    polymarket = PolymarketClient()
+    geocoding = GeocodingClient()
+    weather = WeatherEnsembleClient()
+
+    try:
+        event = polymarket.get_event_by_slug(slug)
+        location_name = parse_event_location(event)
+        target_date = parse_event_date(event)
+        location = geocoding.resolve(location_name)
+        forecasts = weather.get_temperature_forecasts(location, target_date)
+        forecast_frame = build_forecast_frame(forecasts)
+        market_frame = build_market_frame(event)
+        market_frame = add_model_probabilities(market_frame, forecast_frame)
+        density_frame = build_density(forecast_frame, market_frame)
+
+        histories = {}
+
+        if include_history:
+            histories = polymarket.get_event_price_histories(
+                event,
+                interval="max",
+                fidelity=30,
+            )
+
+        history_frame = build_history_frame(event, histories)
+        summary = build_summary(
+            event,
+            location,
+            market_frame,
+            forecast_frame,
+        )
+
+        return {
+            "event": event,
+            "location": location,
+            "summary": summary,
+            "markets": market_frame,
+            "forecasts": forecast_frame,
+            "density": density_frame,
+            "history": history_frame,
+        }
+    finally:
+        polymarket.close()
+        geocoding.close()
+        weather.close()
+
+```
+
+## `weather_markets/logic/precipitation.py`
+
+```python
+def analyze_precipitation_market(*args, **kwargs):
+    raise NotImplementedError("TODO")
+
+```
+
+## `weather_markets/logic/drought.py`
+
+```python
+def analyze_drought_market(*args, **kwargs):
+    raise NotImplementedError("TODO")
+
+```
+
+## `weather_markets/logic/global_weather.py`
+
+```python
+def analyze_global_market(*args, **kwargs):
+    raise NotImplementedError("TODO")
+
+```
+
+## `weather_markets/logic/tornadoes.py`
+
+```python
+def analyze_tornado_market(*args, **kwargs):
+    raise NotImplementedError("TODO")
+
+```
+
+## `weather_markets/logic/hurricanes.py`
+
+```python
+def analyze_hurricane_market(*args, **kwargs):
+    raise NotImplementedError("TODO")
+
+```
+
+## `weather_markets/logic/earthquakes.py`
+
+```python
+def analyze_earthquake_market(*args, **kwargs):
+    raise NotImplementedError("TODO")
+
+```
+
+## `weather_markets/logic/volcanoes.py`
+
+```python
+def analyze_volcano_market(*args, **kwargs):
+    raise NotImplementedError("TODO")
+
+```
+
+## `weather_markets/logic/pandemics.py`
+
+```python
+def analyze_pandemic_market(*args, **kwargs):
+    raise NotImplementedError("TODO")
+
+```
+
+## `weather_markets/visualization/__init__.py`
+
+```python
+from weather_markets.visualization.plots import plot_temperature_analysis
+
+```
+
+## `weather_markets/visualization/theme.py`
+
+```python
+import matplotlib as mpl
+import seaborn as sns
+
+BACKGROUND = "#07111F"
+PANEL = "#0D1B2A"
+PANEL_LIGHT = "#13263A"
+TEXT = "#E8F1F8"
+MUTED = "#89A2B8"
+GRID = "#294157"
+CYAN = "#3DD9EB"
+BLUE = "#5B8FF9"
+PURPLE = "#A78BFA"
+GREEN = "#45E0A8"
+RED = "#FF6B7A"
+ORANGE = "#FFB454"
+YELLOW = "#F6E05E"
+
+
+def apply_theme():
+    sns.set_theme(style="darkgrid")
+    mpl.rcParams.update(
+        {
+            "figure.facecolor": BACKGROUND,
+            "savefig.facecolor": BACKGROUND,
+            "axes.facecolor": PANEL,
+            "axes.edgecolor": GRID,
+            "axes.labelcolor": TEXT,
+            "axes.titlecolor": TEXT,
+            "axes.titleweight": "bold",
+            "axes.grid": True,
+            "grid.color": GRID,
+            "grid.alpha": 0.42,
+            "grid.linewidth": 0.7,
+            "xtick.color": MUTED,
+            "ytick.color": MUTED,
+            "text.color": TEXT,
+            "font.family": "DejaVu Sans",
+            "legend.facecolor": PANEL_LIGHT,
+            "legend.edgecolor": GRID,
+            "legend.labelcolor": TEXT,
+            "lines.linewidth": 2.2,
+        }
+    )
+
+```
+
